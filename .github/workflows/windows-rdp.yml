@@ -102,7 +102,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $botPath = "C:\file-to-link-bot"
           if (Test-Path $botPath) { Remove-Item -Path $botPath -Recurse -Force }
-          $branch = "${{ github.ref_name }}"\n          if ([string]::IsNullOrWhiteSpace($branch)) { throw "Could not determine workflow branch." }\n          git clone --branch $branch --single-branch "https://github.com/siasoltoon/file-to-link-bot.git" $botPath
+          $branch = "${{ github.ref_name }}"
+          if ([string]::IsNullOrWhiteSpace($branch)) { throw "Could not determine workflow branch." }
+          git clone --branch $branch --single-branch "https://github.com/siasoltoon/file-to-link-bot.git" $botPath
           Set-Location $botPath
           Write-Host "Bot repository cloned."
           Write-Host "Commit: $(git rev-parse --short HEAD)"
