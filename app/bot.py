@@ -691,7 +691,7 @@ async def _process_media(event, download_clients) -> None:
             "✅ آپلود کامل شد و لینک آماده است!\n\n"
             f"📁 {filename}\n"
             f"💾 {_human_size(actual_size)}\n"
-            "⏳ اعتبار لینک و نگهداری فایل: بدون انقضا\n"
+            f"⏳ {validity}\n"
             f"🔗 نوع لینک: {link_kind}\n\n"
             f"🌐 {link}"
         )
