@@ -580,10 +580,6 @@ async def _process_media(event, download_clients) -> None:
     if not message or not message.media:
         return
 
-    if not settings.public_base_url:
-        await event.reply("⚠️ لینک دائمی هنوز پیکربندی نشده است. مدیر ربات باید PUBLIC_BASE_URL را تنظیم کند.")
-        return
-
     tg_file = message.file
     if tg_file is None:
         return
@@ -676,8 +672,20 @@ async def _process_media(event, download_clients) -> None:
             await asyncio.to_thread(storage.delete_file, object_key)
             raise
 
-        link = f"{settings.public_base_url.rstrip('/')}/d/{token}"
-        link_kind = "لینک ثابت و بدون انقضا"
+        if settings.public_base_url:
+            link = f"{settings.public_base_url.rstrip('/')}/d/{token}"
+            link_kind = "لینک ثابت و بدون انقضا (نیازمند API عمومی و پایدار)"
+            validity = "اعتبار لینک: بدون انقضا؛ تا زمانی که API و رکورد دیتابیس فعال باشند"
+        else:
+            link = await asyncio.to_thread(
+                storage.presigned_download_url,
+                object_key,
+                filename,
+                settings.direct_link_expires_seconds,
+                content_type,
+            )
+            link_kind = "لینک مستقیم موقت Fil.one"
+            validity = f"اعتبار لینک: {settings.direct_link_expires_seconds // 86400} روز"
 
         await status.edit(
             "✅ آپلود کامل شد و لینک آماده است!\n\n"
