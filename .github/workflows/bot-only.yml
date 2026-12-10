@@ -1,0 +1,95 @@
+name: Bot Only - Windows Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      connection_count:
+        description: "Independent Telegram MTProto download connections"
+        required: true
+        default: "4"
+        type: choice
+        options:
+          - "4"
+          - "6"
+          - "8"
+      download_dc:
+        description: "Telegram download DC: auto uses the file's DC"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - "auto"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+
+permissions:
+  contents: read
+
+jobs:
+  bot-only:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+      TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+      TELEGRAM_DOWNLOAD_CONNECTIONS: ${{ inputs.connection_count }}
+      TELEGRAM_DOWNLOAD_WORKERS: "4"
+      TELEGRAM_DOWNLOAD_DC: ${{ inputs.download_dc }}
+      S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+      S3_REGION: eu-west-1
+      S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+      S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      DIRECT_LINK_EXPIRES_SECONDS: 604800
+      MAX_FILE_BYTES: 2000000000
+
+    steps:
+      - name: 1. Checkout selected branch
+        uses: actions/checkout@v4
+
+      - name: 2. Restore Telegram session
+        uses: actions/cache@v4
+        with:
+          path: file-to-link-bot.session
+          key: file-to-link-bot-telegram-session-v1
+
+      - name: 3. Bootstrap Windows bot environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "Preparing Windows environment..."
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\setup_windows.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Windows bootstrap failed." }
+
+      - name: 4. Validate bot configuration
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @("BOT_TOKEN","TELEGRAM_API_ID","TELEGRAM_API_HASH","S3_ENDPOINT_URL","S3_ACCESS_KEY_ID","S3_SECRET_ACCESS_KEY","S3_BUCKET")
+          foreach ($name in $required) {
+              $value = [Environment]::GetEnvironmentVariable($name)
+              if ([string]::IsNullOrWhiteSpace($value)) { throw "Required bot environment variable is missing: $name" }
+              Write-Host "OK: $name is configured"
+          }
+          Write-Host "Telegram downloader connections: $env:TELEGRAM_DOWNLOAD_CONNECTIONS"
+          Write-Host "Telegram downloader workers: $env:TELEGRAM_DOWNLOAD_WORKERS"
+          Write-Host "Telegram download DC: $env:TELEGRAM_DOWNLOAD_DC"
+          if (Test-Path "file-to-link-bot.session") {
+              Write-Host "Telegram session cache: restored"
+          } else {
+              Write-Host "Telegram session cache: not found; first authorization may be required"
+          }
+          py -3.13 scripts\healthcheck.py
+          if ($LASTEXITCODE -ne 0) { throw "Bot health check failed." }
+
+      - name: 5. Run Telegram bot
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "Starting File To Link Bot without RDP or Tailscale..."
+          Write-Host "The bot runs in the foreground until the workflow is stopped or reaches its time limit."
+          py -3.13 -u -m app.bot
+          if ($LASTEXITCODE -ne 0) { throw "File To Link Bot exited with code $LASTEXITCODE." }
