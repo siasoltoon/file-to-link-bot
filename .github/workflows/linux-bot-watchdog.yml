@@ -1,0 +1,34 @@
+name: Linux Bot Watchdog
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: file-to-link-linux-watchdog
+  cancel-in-progress: false
+
+jobs:
+  ensure-runner:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check whether the Linux bot runner is queued or active
+        id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          active="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/linux-bot-runner.yml/runs?per_page=20" --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | length')"
+          echo "active=$active" >> "$GITHUB_OUTPUT"
+          echo "Queued or active Linux bot runs: $active"
+      - name: Start the bot if no run is active
+        if: steps.status.outputs.active == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run linux-bot-runner.yml --ref main
