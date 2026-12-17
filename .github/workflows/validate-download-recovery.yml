@@ -1,0 +1,32 @@
+name: Validate Telegram Download Recovery
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/linux-bot-runner.yml"
+      - ".github/workflows/validate-download-recovery.yml"
+  push:
+    branches: [fix/telegram-download-cancellation-recovery]
+    paths:
+      - "app/**"
+      - ".github/workflows/linux-bot-runner.yml"
+      - ".github/workflows/validate-download-recovery.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: Python syntax validation
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile application and scripts
+        run: python -m compileall -q app scripts

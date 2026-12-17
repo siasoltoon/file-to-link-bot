@@ -21,15 +21,14 @@ from .storage import storage
 
 
 # Telegram upload.getFile allows at most 512 KiB per request.
-# Keep a pool of independent MTProto connections. In the normal 4x4 setup
-# every worker gets its own connection, while larger worker counts can safely
-# share the pool. The downloader connections do not receive bot updates.
+# Keep spare independent MTProto connections so a recovering worker can move
+# without disconnecting a connection currently used by another worker.
 TELEGRAM_DOWNLOAD_PART_SIZE_KB = 512
 TELEGRAM_DOWNLOAD_CONNECTIONS = max(
     1, min(int(os.getenv("TELEGRAM_DOWNLOAD_CONNECTIONS", "8")), 8)
 )
 TELEGRAM_DOWNLOAD_WORKERS = max(
-    1, min(int(os.getenv("TELEGRAM_DOWNLOAD_WORKERS", "32")), 32)
+    1, min(int(os.getenv("TELEGRAM_DOWNLOAD_WORKERS", "2")), 32)
 )
 TELEGRAM_DOWNLOAD_DC = os.getenv("TELEGRAM_DOWNLOAD_DC", "auto").strip().lower()
 TELEGRAM_DOWNLOAD_PROXY_URL = os.getenv("TELEGRAM_DOWNLOAD_PROXY_URL", "").strip()
@@ -37,10 +36,10 @@ TELEGRAM_DOWNLOAD_LOG_INTERVAL_SECONDS = max(
     2.0, float(os.getenv("TELEGRAM_DOWNLOAD_LOG_INTERVAL_SECONDS", "5"))
 )
 TELEGRAM_DOWNLOAD_STALL_SECONDS = max(
-    10.0, float(os.getenv("TELEGRAM_DOWNLOAD_STALL_SECONDS", "15"))
+    10.0, float(os.getenv("TELEGRAM_DOWNLOAD_STALL_SECONDS", "45"))
 )
 TELEGRAM_DOWNLOAD_REQUEST_TIMEOUT_SECONDS = max(
-    8.0, float(os.getenv("TELEGRAM_DOWNLOAD_REQUEST_TIMEOUT_SECONDS", "12"))
+    8.0, float(os.getenv("TELEGRAM_DOWNLOAD_REQUEST_TIMEOUT_SECONDS", "30"))
 )
 TELEGRAM_DOWNLOAD_MAX_RECOVERIES = max(
     2, int(os.getenv("TELEGRAM_DOWNLOAD_MAX_RECOVERIES", "12"))
@@ -220,14 +219,17 @@ async def _download_telegram_file(
             raise ValueError("TELEGRAM_DOWNLOAD_DC must be auto or one of 1,2,3,4,5")
 
     part_size = TELEGRAM_DOWNLOAD_PART_SIZE_KB * 1024
+    connection_count = max(1, min(len(download_clients), TELEGRAM_DOWNLOAD_CONNECTIONS))
+    # Never let two workers share a downloader client: reconnecting one failed
+    # transport must not interrupt another worker's in-flight GetFile request.
     worker_count = max(
         1,
         min(
             TELEGRAM_DOWNLOAD_WORKERS,
+            connection_count,
             (file_size + part_size - 1) // part_size,
         ),
     )
-    connection_count = max(1, min(len(download_clients), TELEGRAM_DOWNLOAD_CONNECTIONS))
     stride = worker_count * part_size
     downloaded_total = 0
     progress_lock = asyncio.Lock()
@@ -345,7 +347,12 @@ async def _download_telegram_file(
             worker_load = [0] * connection_count
             for assigned in worker_connection:
                 worker_load[assigned] += 1
-            candidates = [i for i in range(connection_count) if i != current_connection]
+            # Only move to an idle connection. Reassigning a connection that
+            # belongs to another worker can interrupt that worker's MTProto request.
+            candidates = [
+                i for i in range(connection_count)
+                if i != current_connection and worker_load[i] == 0
+            ]
             healthy = [
                 i
                 for i in candidates
@@ -440,8 +447,20 @@ async def _download_telegram_file(
             f"offset={offset} recovery={recoveries} reason={reason!r}",
             flush=True,
         )
-        await asyncio.sleep(0.15)
+        # Exponential backoff prevents rapid reconnect loops during a Telegram outage.
+        await asyncio.sleep(min(0.5 * (2 ** min(recoveries - 1, 4)), 8.0))
         return new_connection, recoveries
+
+    async def close_download_iterator(iterator) -> None:
+        try:
+            await asyncio.wait_for(iterator.close(), timeout=3.0)
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling():
+                raise
+        except BaseException:
+            # A failed/expired iterator should not prevent its worker from retrying.
+            pass
 
     async def worker(worker_index: int) -> None:
         nonlocal downloaded_total
@@ -454,21 +473,22 @@ async def _download_telegram_file(
                 async with stats_lock:
                     connection_index = worker_connection[worker_index]
                 client = download_clients[connection_index]
-                if not client.is_connected():
-                    await reconnect_connection(connection_index)
-
-                iterator = client._iter_download(
-                    location,
-                    offset=offset,
-                    stride=stride,
-                    chunk_size=part_size,
-                    request_size=part_size,
-                    file_size=file_size,
-                    msg_data=msg_data,
-                    dc_id=requested_dc_id,
-                )
+                iterator = None
                 iterator_closed = False
                 try:
+                    if not client.is_connected():
+                        await reconnect_connection(connection_index)
+
+                    iterator = client._iter_download(
+                        location,
+                        offset=offset,
+                        stride=stride,
+                        chunk_size=part_size,
+                        request_size=part_size,
+                        file_size=file_size,
+                        msg_data=msg_data,
+                        dc_id=requested_dc_id,
+                    )
                     while offset < file_size:
                         try:
                             chunk = await asyncio.wait_for(
@@ -501,16 +521,35 @@ async def _download_telegram_file(
                     raise RuntimeError(
                         f"download iterator ended early at offset={offset}"
                     )
+                except asyncio.CancelledError as exc:
+                    # Task.cancel() is an intentional shutdown; do not swallow it.
+                    # A CancelledError with no cancellation request on this worker
+                    # came from the underlying Telethon request and is recoverable.
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling():
+                        raise
+                    print(
+                        f"DOWNLOAD REQUEST CANCELLED INTERNALLY: worker={worker_index + 1}/"
+                        f"{worker_count} connection=C{connection_index + 1} "
+                        f"offset={offset}; attempting recovery",
+                        flush=True,
+                    )
+                    if iterator is not None and not iterator_closed:
+                        iterator_closed = True
+                        await close_download_iterator(iterator)
+                    connection_index, recoveries = await recover_worker(
+                        worker_index,
+                        connection_index,
+                        offset,
+                        recoveries,
+                        exc,
+                    )
+                    continue
                 except Exception as exc:
                     if is_recoverable_download_error(exc):
-                        try:
-                            await asyncio.wait_for(
-                                iterator.close(),
-                                timeout=3.0,
-                            )
+                        if iterator is not None and not iterator_closed:
                             iterator_closed = True
-                        except Exception:
-                            pass
+                            await close_download_iterator(iterator)
                         connection_index, recoveries = await recover_worker(
                             worker_index,
                             connection_index,
@@ -529,11 +568,9 @@ async def _download_telegram_file(
                     print(traceback.format_exc(), flush=True)
                     raise
                 finally:
-                    if not iterator_closed:
-                        try:
-                            await asyncio.wait_for(iterator.close(), timeout=3.0)
-                        except Exception:
-                            pass
+                    if iterator is not None and not iterator_closed:
+                        iterator_closed = True
+                        await close_download_iterator(iterator)
 
         elapsed = max(time.monotonic() - worker_started, 0.001)
         print(
