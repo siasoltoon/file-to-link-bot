@@ -1,5 +1,10 @@
 name: Windows Cloud RDP + File To Link Bot
 
+# Share the single-poller lock with the Linux and bot-only workflows.
+concurrency:
+  group: file-to-link-telegram-poller
+  cancel-in-progress: false
+
 on:
   workflow_dispatch:
     inputs:
