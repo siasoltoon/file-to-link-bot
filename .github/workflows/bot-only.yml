@@ -27,6 +27,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: file-to-link-telegram-poller
+  cancel-in-progress: false
+
 jobs:
   bot-only:
     runs-on: windows-latest
