@@ -6,7 +6,7 @@ on:
       connection_count:
         description: "Independent Telegram MTProto download connections"
         required: true
-        default: "4"
+        default: "8"
         type: choice
         options: ["4", "6", "8"]
       download_dc:
@@ -35,7 +35,7 @@ jobs:
       TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
       TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
       TELEGRAM_DOWNLOAD_CONNECTIONS: ${{ inputs.connection_count }}
-      TELEGRAM_DOWNLOAD_WORKERS: "2"
+      TELEGRAM_DOWNLOAD_WORKERS: "4"
       TELEGRAM_DOWNLOAD_REQUEST_TIMEOUT_SECONDS: "30"
       TELEGRAM_DOWNLOAD_STALL_SECONDS: "45"
       TELEGRAM_DOWNLOAD_MAX_RECOVERIES: "12"
