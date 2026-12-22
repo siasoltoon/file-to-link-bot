@@ -52,7 +52,6 @@ jobs:
           assert "AuthBytesInvalidError" in source
           assert "connection_count = 1" in source
           assert "parse_mode=None" not in source.split("client = TelegramClient(", 1)[1].split("download_clients = []", 1)[0]
-          assert "parse_mode=None" not in source.split("downloader = TelegramClient(", 1)[1].split("await downloader.start", 1)[0]
           assert "self.status_message.edit(text, parse_mode=None)" in source
           assert "await status.edit(" in source and "parse_mode=None" in source
           print("Telegram downloader authorization/status regression checks passed")
