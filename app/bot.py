@@ -10,9 +10,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from telethon import TelegramClient, events
-from telethon.errors import MessageNotModifiedError
+from telethon.errors import AuthBytesInvalidError, MessageNotModifiedError
 from telethon.network.connection.tcpabridged import ConnectionTcpAbridged
-from telethon.sessions import MemorySession
 from telethon.tl import types
 
 from .config import settings
@@ -21,12 +20,9 @@ from .storage import storage
 
 
 # Telegram upload.getFile allows at most 512 KiB per request.
-# Keep spare independent MTProto connections so a recovering worker can move
-# without disconnecting a connection currently used by another worker.
+# All workers share one authorized Telethon client so Telethon serializes
+# cross-DC authorization export/import and caches one sender per target DC.
 TELEGRAM_DOWNLOAD_PART_SIZE_KB = 512
-TELEGRAM_DOWNLOAD_CONNECTIONS = max(
-    1, min(int(os.getenv("TELEGRAM_DOWNLOAD_CONNECTIONS", "8")), 8)
-)
 TELEGRAM_DOWNLOAD_WORKERS = max(
     1, min(int(os.getenv("TELEGRAM_DOWNLOAD_WORKERS", "2")), 32)
 )
@@ -219,14 +215,11 @@ async def _download_telegram_file(
             raise ValueError("TELEGRAM_DOWNLOAD_DC must be auto or one of 1,2,3,4,5")
 
     part_size = TELEGRAM_DOWNLOAD_PART_SIZE_KB * 1024
-    connection_count = max(1, min(len(download_clients), TELEGRAM_DOWNLOAD_CONNECTIONS))
-    # Never let two workers share a downloader client: reconnecting one failed
-    # transport must not interrupt another worker's in-flight GetFile request.
+    connection_count = 1  # one shared authorized client; Telethon pools the DC sender
     worker_count = max(
         1,
         min(
             TELEGRAM_DOWNLOAD_WORKERS,
-            connection_count,
             (file_size + part_size - 1) // part_size,
         ),
     )
@@ -241,7 +234,7 @@ async def _download_telegram_file(
     last_progress_seen = 0
     worker_bytes = [0] * worker_count
     worker_last_progress = [download_started] * worker_count
-    worker_connection = [i % connection_count for i in range(worker_count)]
+    worker_connection = [0] * worker_count
     connection_bytes = [0] * connection_count
     connection_last_progress = [download_started] * connection_count
     connection_recoveries = [0] * connection_count
@@ -405,7 +398,7 @@ async def _download_telegram_file(
                 raise
 
     def is_recoverable_download_error(exc: BaseException) -> bool:
-        if isinstance(exc, (asyncio.TimeoutError, TimeoutError, OSError, ConnectionError)):
+        if isinstance(exc, (AuthBytesInvalidError, asyncio.TimeoutError, TimeoutError, OSError, ConnectionError)):
             return True
         if isinstance(exc, ValueError) and "Request was unsuccessful" in str(exc):
             return True
@@ -429,12 +422,19 @@ async def _download_telegram_file(
         async with stats_lock:
             connection_last_failure[current_connection] = time.monotonic()
 
-        # Reset the failed transport before reusing the pool. This prevents a
-        # half-open MTProto socket from being selected repeatedly after a timeout.
-        try:
-            await reconnect_connection(current_connection)
-        except Exception:
-            pass
+        # With one shared client, do not disconnect a healthy session while
+        # sibling workers may be using its cached cross-DC sender. AuthBytesInvalid
+        # is retried with a fresh export/import attempt; reconnect only if offline.
+        if connection_count > 1:
+            try:
+                await reconnect_connection(current_connection)
+            except Exception:
+                pass
+        elif not download_clients[0].is_connected():
+            try:
+                await reconnect_connection(0)
+            except Exception:
+                pass
 
         new_connection = await choose_recovery_connection(current_connection)
         async with stats_lock:
@@ -767,6 +767,8 @@ async def main() -> None:
         "file-to-link-bot",
         settings.telegram_api_id,
         settings.telegram_api_hash,
+        connection=ConnectionTcpAbridged,
+        proxy=TELEGRAM_DOWNLOAD_PROXY,
         request_retries=5,
         connection_retries=5,
         retry_delay=3,
@@ -776,47 +778,13 @@ async def main() -> None:
     download_clients = []
     try:
         await client.start(bot_token=settings.bot_token)
-        base_session = client.session
-        if not base_session.auth_key:
-            raise RuntimeError("Main Telegram session has no auth key after bot login")
-
-        print("Telegram bot authorization: ready", flush=True)
-
-        for index in range(TELEGRAM_DOWNLOAD_CONNECTIONS):
-            downloader_session = MemorySession()
-            downloader_session.set_dc(
-                base_session.dc_id,
-                base_session.server_address,
-                base_session.port,
-            )
-            # Each downloader must own a distinct Telegram authorization key.
-            # Reusing the main client's auth_key across MemorySessions can make
-            # Telegram reject cross-DC ImportAuthorization during GetFile requests.
-            downloader = TelegramClient(
-                downloader_session,
-                settings.telegram_api_id,
-                settings.telegram_api_hash,
-                connection=ConnectionTcpAbridged,
-                proxy=TELEGRAM_DOWNLOAD_PROXY,
-                receive_updates=False,
-                request_retries=5,
-                connection_retries=5,
-                retry_delay=3,
-                auto_reconnect=True,
-            )
-            await downloader.start(bot_token=settings.bot_token)
-            if not downloader.is_connected() or not await downloader.is_user_authorized():
-                raise RuntimeError(
-                    f"Telegram download connection {index + 1} failed bot authorization"
-                )
-            download_clients.append(downloader)
-            print(
-                f"Telegram download connection {index + 1}/{TELEGRAM_DOWNLOAD_CONNECTIONS} ready "
-                f"(dc={downloader.session.dc_id}, transport=abridged, "
-                f"authorization=independent, "
-                f"route={'proxy' if TELEGRAM_DOWNLOAD_PROXY else 'direct'})",
-                flush=True,
-            )
+        if not client.is_connected() or not await client.is_user_authorized():
+            raise RuntimeError("Telegram bot authorization failed")
+        download_clients.append(client)
+        print(
+            "Telegram bot authorization: ready; downloader uses the same shared session",
+            flush=True,
+        )
 
         @client.on(events.NewMessage(pattern=r"^/start(?:@\w+)?$"))
         async def start_handler(event):
@@ -836,7 +804,7 @@ async def main() -> None:
         me = await client.get_me()
         print(f"Bot started as @{getattr(me, 'username', None) or me.id}", flush=True)
         print(
-            f"Telegram downloader: {TELEGRAM_DOWNLOAD_CONNECTIONS} MTProto connections × "
+            f"Telegram downloader: shared bot authorization/session × "
             f"{TELEGRAM_DOWNLOAD_WORKERS} concurrent download workers × "
             f"{TELEGRAM_DOWNLOAD_PART_SIZE_KB} KiB requests × abridged TCP × "
             f"route={'proxy' if TELEGRAM_DOWNLOAD_PROXY else 'direct'} × "
@@ -845,11 +813,6 @@ async def main() -> None:
         )
         await client.run_until_disconnected()
     finally:
-        for downloader in download_clients:
-            try:
-                await downloader.disconnect()
-            except Exception:
-                pass
         try:
             await client.disconnect()
         except Exception:
