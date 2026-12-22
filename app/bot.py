@@ -765,6 +765,9 @@ async def main() -> None:
         "file-to-link-bot",
         settings.telegram_api_id,
         settings.telegram_api_hash,
+        # Filenames and user-provided text may contain Markdown metacharacters.
+        # Plain-text mode prevents Telegram entity-offset errors during edits.
+        parse_mode=None,
         request_retries=5,
         connection_retries=5,
         retry_delay=3,
@@ -787,8 +790,9 @@ async def main() -> None:
                 base_session.server_address,
                 base_session.port,
             )
-            downloader_session.auth_key = base_session.auth_key
-
+            # Each downloader must own a distinct Telegram authorization key.
+            # Reusing the main client's auth_key across MemorySessions can make
+            # Telegram reject cross-DC ImportAuthorization during GetFile requests.
             downloader = TelegramClient(
                 downloader_session,
                 settings.telegram_api_id,
@@ -796,20 +800,22 @@ async def main() -> None:
                 connection=ConnectionTcpAbridged,
                 proxy=TELEGRAM_DOWNLOAD_PROXY,
                 receive_updates=False,
+                parse_mode=None,
                 request_retries=5,
                 connection_retries=5,
                 retry_delay=3,
                 auto_reconnect=True,
             )
-            await downloader.connect()
-            if not downloader.is_connected():
+            await downloader.start(bot_token=settings.bot_token)
+            if not downloader.is_connected() or not await downloader.is_user_authorized():
                 raise RuntimeError(
-                    f"Telegram download connection {index + 1} failed to connect"
+                    f"Telegram download connection {index + 1} failed bot authorization"
                 )
             download_clients.append(downloader)
             print(
                 f"Telegram download connection {index + 1}/{TELEGRAM_DOWNLOAD_CONNECTIONS} ready "
                 f"(dc={downloader.session.dc_id}, transport=abridged, "
+                f"authorization=independent, "
                 f"route={'proxy' if TELEGRAM_DOWNLOAD_PROXY else 'direct'})",
                 flush=True,
             )
