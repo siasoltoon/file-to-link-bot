@@ -124,7 +124,7 @@ class _ProgressReporter:
 
         async def edit_status() -> None:
             try:
-                await self.status_message.edit(text)
+                await self.status_message.edit(text, parse_mode=None)
             except MessageNotModifiedError:
                 pass
             except Exception as exc:
@@ -659,7 +659,7 @@ async def _process_media(event, download_clients) -> None:
                 download_progress.download_callback,
             )
         else:
-            await status.edit("⏬ در حال دانلود فایل از تلگرام...")
+            await status.edit("⏬ در حال دانلود فایل از تلگرام...", parse_mode=None)
             downloaded = await message.download_media(
                 file=temp_path,
             )
@@ -674,7 +674,8 @@ async def _process_media(event, download_clients) -> None:
         await status.edit(
             "⬆️ فایل دریافت شد؛ در حال آپلود به فضای ابری...\n"
             f"📁 {filename}\n"
-            f"💾 {_human_size(actual_size)}"
+            f"💾 {_human_size(actual_size)}",
+            parse_mode=None,
         )
 
         token = secrets.token_urlsafe(24)
@@ -730,13 +731,14 @@ async def _process_media(event, download_clients) -> None:
             f"💾 {_human_size(actual_size)}\n"
             f"⏳ {validity}\n"
             f"🔗 نوع لینک: {link_kind}\n\n"
-            f"🌐 {link}"
+            f"🌐 {link}",
+            parse_mode=None,
         )
     except Exception as exc:
         print(f"file processing error: {exc!r}", flush=True)
         print(traceback.format_exc(), flush=True)
         try:
-            await status.edit("❌ پردازش فایل ناموفق بود. لاگ VPS را بررسی کنید و دوباره تلاش کنید.")
+            await status.edit("❌ پردازش فایل ناموفق بود. لاگ VPS را بررسی کنید و دوباره تلاش کنید.", parse_mode=None)
         except Exception:
             pass
     finally:
@@ -765,9 +767,6 @@ async def main() -> None:
         "file-to-link-bot",
         settings.telegram_api_id,
         settings.telegram_api_hash,
-        # Filenames and user-provided text may contain Markdown metacharacters.
-        # Plain-text mode prevents Telegram entity-offset errors during edits.
-        parse_mode=None,
         request_retries=5,
         connection_retries=5,
         retry_delay=3,
@@ -800,7 +799,6 @@ async def main() -> None:
                 connection=ConnectionTcpAbridged,
                 proxy=TELEGRAM_DOWNLOAD_PROXY,
                 receive_updates=False,
-                parse_mode=None,
                 request_retries=5,
                 connection_retries=5,
                 retry_delay=3,
