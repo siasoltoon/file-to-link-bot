@@ -40,6 +40,18 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q app scripts
 
+      - name: Verify Telegram downloader authorization and plain-text status mode
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          source = Path("app/bot.py").read_text(encoding="utf-8")
+          assert "await downloader.start(bot_token=settings.bot_token)" in source
+          assert "downloader_session.auth_key = base_session.auth_key" not in source
+          assert "parse_mode=None" in source
+          print("Telegram downloader authorization/status regression checks passed")
+          PY
+
       - name: Verify Fil.one region and path-style client configuration
         run: |
           python - <<'PY'
